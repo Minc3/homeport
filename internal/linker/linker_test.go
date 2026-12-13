@@ -248,7 +248,9 @@ func TestLinkerLoadsOnlyItsOwnMarkingTable(t *testing.T) {
 	l.reconcile(context.Background())
 
 	for _, c := range f.calls {
-		if !strings.HasPrefix(c, "nft ") {
+		// Listing the table names reads the kernel and touches no table; the
+		// rule pass asks it to learn whether the egress table is loaded.
+		if !strings.HasPrefix(c, "nft ") || c == "nft list tables" {
 			continue
 		}
 		if !strings.Contains(c, "linker-return.nft") {
@@ -646,5 +648,76 @@ func TestReconcileDoesNotReloadAnIntactReturnRuleset(t *testing.T) {
 	l.reconcile(context.Background())
 	if f.ran("linker-return.nft") {
 		t.Errorf("reconcile reloaded a table that was already loaded; calls were %v", f.calls)
+	}
+}
+
+// The egress table survives a rule flush and its rules do not, so after
+// systemd-networkd restarts the table goes on marking container traffic with
+// nothing routing the mark: it leaves by this host's own internet. retryEgress
+// does not cover it, because the install succeeded. The reconciler must put
+// the lookup and its refusal back while egress is installed.
+func TestReconcileRestoresTheEgressRulesAFlushRemoved(t *testing.T) {
+	f := &fakeRunner{replies: map[string]string{
+		"ip route get 192.168.1.2": "192.168.1.2 dev eth0 src 192.168.1.50 uid 0",
+	}}
+	l := testLinker(t, f)
+	l.applyEgress(context.Background(), []string{"172.18.0.0/16"})
+	f.replies["nft list tables"] = "table ip failover_linker_return\ntable ip failover_linker_egress"
+
+	// Every rule read answers empty: the list as networkd leaves it.
+	f.calls = nil
+	l.reconcile(context.Background())
+
+	for _, want := range []string{
+		"ip rule add fwmark 0x301 lookup 200",
+		"ip rule add fwmark 0x301 unreachable",
+	} {
+		if !f.ran(want) {
+			t.Errorf("reconcile did not restore %q; calls were %v", want, f.calls)
+		}
+	}
+	if f.ran("linker-egress.nft") {
+		t.Errorf("restoring the rules reloaded the ruleset, which was never lost; calls were %v", f.calls)
+	}
+}
+
+// Only a loaded egress table is defended. A push whose networks all failed to
+// parse on a host that never had egress installs nothing, and an empty push
+// removes the table: neither may be undone by the reconciler adding the rules
+// back for a table that is not there.
+func TestReconcileDoesNotGiveEgressRulesToAHostWithNone(t *testing.T) {
+	for _, push := range [][]string{{"not-a-network"}, {}} {
+		f := &fakeRunner{replies: map[string]string{
+			"ip route get 192.168.1.2": "192.168.1.2 dev eth0 src 192.168.1.50 uid 0",
+		}}
+		l := testLinker(t, f)
+		l.applyEgress(context.Background(), push)
+
+		f.calls = nil
+		l.reconcile(context.Background())
+		if f.ran("ip rule add fwmark 0x301") {
+			t.Errorf("push %v: reconcile added an egress rule for egress that is not installed; calls were %v",
+				push, f.calls)
+		}
+	}
+}
+
+// The table is what decides, not the last push. A push whose networks all fail
+// to parse leaves the previous egress table loaded and marking - deliberately,
+// see applyEgress - so its rules must still come back after a flush, or the
+// marked traffic leaves by this host's own internet.
+func TestReconcileDefendsAnEgressTableAnUnusablePushLeftLoaded(t *testing.T) {
+	f := &fakeRunner{replies: map[string]string{
+		"ip route get 192.168.1.2": "192.168.1.2 dev eth0 src 192.168.1.50 uid 0",
+	}}
+	l := testLinker(t, f)
+	l.applyEgress(context.Background(), []string{"172.18.0.0/16"})
+	l.applyEgress(context.Background(), []string{"not-a-network"})
+	f.replies["nft list tables"] = "table ip failover_linker_egress"
+
+	f.calls = nil
+	l.reconcile(context.Background())
+	if !f.ran("ip rule add fwmark 0x301 lookup 200") {
+		t.Errorf("the rules of an egress table still loaded were not restored; calls were %v", f.calls)
 	}
 }

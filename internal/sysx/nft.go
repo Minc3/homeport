@@ -827,6 +827,29 @@ func ForwardIsBlocked(ctx context.Context, r Runner) bool {
 	return false
 }
 
+// TableLoaded reports whether an `ip` family nftables table of this name is in
+// the kernel, asked of the kernel rather than of any record an agent keeps.
+//
+// The rule reconcilers need this to decide whether a mark rule is still
+// wanted. A record is the wrong thing to ask, because the table outlives every
+// record of it: a disarm leaves it loaded (invariant 13), a refused push leaves
+// the previous one loaded, and a restarted process remembers neither. If a
+// table that is still marking packets loses its rule, the marked packets fall
+// through to main, which is the leak the rule is there to prevent. It reads
+// `nft list tables`, which is a few lines whatever the tables hold.
+func TableLoaded(ctx context.Context, r Runner, name string) (bool, error) {
+	out, err := r.Run(ctx, "nft", "list", "tables")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "table ip "+name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // TableMissing reports whether an nft failure says the table it was asked
 // about is not in the kernel, as distinct from nft failing to answer at all.
 //

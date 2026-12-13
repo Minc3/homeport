@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -120,6 +121,18 @@ type Engine struct {
 	// Always taken *after* reconfMu, never before. Run's goroutine takes only
 	// this one, so there is no cycle.
 	applyMu sync.Mutex
+
+	// The reconciler's rule pass, guarded by applyMu like everything else that
+	// writes routing. See reconcileRules, and the same fields on the backend's
+	// Agent. rulesOwned is set once applySystemConfig has installed the rules
+	// and cleared by Revert, which removes them; rulesSeen is the listing the
+	// last confirmed pass left; rulesConfirmed says such a pass has happened at
+	// least once since start or revert; rulesFailing marks a streak of failed
+	// repairs.
+	rulesOwned     bool
+	rulesSeen      string
+	rulesConfirmed bool
+	rulesFailing   bool
 
 	active      int
 	pinned      int // operator override; 0 means automatic selection
@@ -1223,6 +1236,12 @@ func (e *Engine) applySystemConfig(ctx context.Context) {
 	e.applyProtect(ctx, cfg, gated, real)
 	e.applyBlocklist(ctx, cfg, gated, real)
 	e.applyShaping(ctx, cfg, gated)
+
+	// Hand the rules to the reconciler. Cleared rather than recorded, so the
+	// next tick runs one full check and retries anything above that failed to
+	// go in, rather than writing it down as the state the kernel should be in.
+	e.rulesOwned = true
+	e.rulesSeen = ""
 }
 
 // applyShaping installs the queue discipline on each tunnel this end sends into.
@@ -1568,6 +1587,8 @@ func (e *Engine) reconcileRouting(ctx context.Context) {
 
 	real := e.realRunner()
 
+	e.reconcileRules(ctx, cfg, active, real)
+
 	for _, p := range cfg.Paths {
 		// A tunnel that is still down is not a repair, it is a path that is
 		// down. EnsureProbeRoute would only fail, noisily, once per tick.
@@ -1653,6 +1674,127 @@ func (e *Engine) reconcileRouting(ctx context.Context) {
 	// configuration save, pinning the backend to one tunnel across every
 	// failover in between.
 	e.dropSupersededHostRoute(ctx, cfg, real, gated)
+}
+
+// reconcileRules puts back any policy-routing rule this agent installed that
+// is no longer in the kernel.
+//
+// The rest of reconcileRouting repairs what an interface takes with it when it
+// is deleted. Rules are not lost that way, so they were installed on apply and
+// never read again - and what does remove them is another program managing
+// the same list. systemd-networkd is the one that found this: by default
+// (ManageForeignRoutingPolicyRules=yes) it deletes every rule it did not
+// create whenever it starts, and an unattended upgrade restarting it took
+// every rule on a live backend with nothing reporting it for four days. The
+// frontend runs on the same kind of host. Here the loss is the control rule,
+// which leaves the backend unable to report in, and the probe rules, which
+// leave each prober measuring whichever tunnel main points at instead of its
+// own - three paths reading healthy over one link.
+//
+// A healthy host costs one `ip rule show` per tick. The full check runs only
+// when that listing differs from the last one confirmed. It never removes a
+// rule the configuration wants; the only deletions are the ones the Ensure
+// helpers make on apply too, strays inside this system's own priority bands.
+// Not reached after a revert, which returns from reconcileRouting before this.
+func (e *Engine) reconcileRules(ctx context.Context, cfg model.Config, active int, real sysx.Runner) {
+	if !e.rulesOwned {
+		return
+	}
+	before, err := sysx.RuleListing(ctx, real)
+	if err != nil {
+		e.rulesFailed(err)
+		return
+	}
+	if before == e.rulesSeen {
+		return
+	}
+
+	var errs []error
+	if err := sysx.EnsureProbeRules(ctx, real, cfg.Paths); err != nil {
+		errs = append(errs, err)
+	}
+	// The control rule is installed with its route, and the route needs a
+	// tunnel, chosen exactly as applySystemConfig chooses it: the active path's
+	// once there is one, and the first that exists only while nothing has been
+	// chosen. Never another path's while the active one's interface is merely
+	// absent - a tunnel mid-restart - because the route would then carry the
+	// control channel over a path the selector did not pick, which may be
+	// disabled or metered. With no usable tunnel the pass is left unconfirmed,
+	// without complaint, and runs again once there is one.
+	iface := ""
+	if p, ok := cfg.PathByID(active); ok {
+		if e.ifaceExists(p.Iface) {
+			iface = p.Iface
+		}
+	} else {
+		for _, p := range cfg.Paths {
+			if e.ifaceExists(p.Iface) {
+				iface = p.Iface
+				break
+			}
+		}
+	}
+	if iface != "" {
+		if err := sysx.EnsureControlRoute(ctx, real, cfg.Overlay.RoutePrefix(),
+			cfg.Overlay.BackendIP, cfg.Overlay.FrontendIP, iface); err != nil {
+			errs = append(errs, fmt.Errorf("control rule: %w", err))
+		}
+	}
+
+	// Reported whether or not every call succeeded: a rule put back is a fact
+	// about the host even when another call failed, and the next tick's
+	// listing already contains it, so this is the only chance to say so.
+	after, readErr := sysx.RuleListing(ctx, real)
+	if readErr == nil {
+		if added := sysx.AddedRules(before, after); len(added) > 0 {
+			if e.rulesConfirmed {
+				e.log.Warn("restored policy-routing rules that were missing from the kernel; "+
+					"unless a failed rule install was logged just before this, something on this host removed them",
+					"rules", added,
+					"hint", "systemd-networkd deletes rules it did not create unless "+
+						"ManageForeignRoutingPolicyRules=no is set - see deploy/SETUP.md")
+				_ = e.st.AddEvent(store.EventSystem, 0,
+					"restored %d policy-routing rules that were missing from the kernel", len(added))
+			} else {
+				// No pass has yet confirmed the full set was ever in - the
+				// frontend that booted before its tunnels is the ordinary case
+				// - so this is the install being finished, not a removal.
+				e.log.Info("installed policy-routing rules that were missing from the kernel; "+
+					"no pass had confirmed them yet, so this is most likely the install being finished",
+					"rules", added,
+					"hint", "if it follows a systemd-networkd restart, see deploy/SETUP.md")
+			}
+		}
+	}
+
+	if err := errors.Join(append(errs, readErr)...); err != nil {
+		// rulesSeen is left alone, so the next tick tries again.
+		e.rulesFailed(err)
+		return
+	}
+	// Checked before the streak is closed: with no tunnel the control rule
+	// could not go in, so the rules are not complete and must not be said to be.
+	if iface == "" {
+		return
+	}
+	if e.rulesFailing {
+		e.rulesFailing = false
+		e.log.Info("policy-routing rules are complete again")
+	}
+	e.rulesSeen = after
+	e.rulesConfirmed = true
+}
+
+// rulesFailed reports a rule pass that could not finish, once per streak: it
+// is retried every ten seconds, and a line per attempt would push everything
+// else out of the journal for as long as the fault lasted.
+func (e *Engine) rulesFailed(err error) {
+	if e.rulesFailing {
+		return
+	}
+	e.rulesFailing = true
+	e.log.Error("cannot restore the policy-routing rules; probes or the control "+
+		"channel may be using the wrong tunnel. Retrying every tick", "err", err)
 }
 
 // reconcileShaping puts back a queue discipline the kernel discarded with its
@@ -2616,6 +2758,12 @@ func (e *Engine) Revert(ctx context.Context) {
 	e.reverted = true
 	cfg := e.cfg
 	e.mu.Unlock()
+	// The rules are about to go, deliberately. applyMu is held, which is what
+	// guards these.
+	e.rulesOwned = false
+	e.rulesSeen = ""
+	e.rulesConfirmed = false
+	e.rulesFailing = false
 
 	// Persisted before the teardown too, and for the same reason in a longer
 	// window: the unit restarts itself, so a crash anywhere between here and

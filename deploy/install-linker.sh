@@ -319,6 +319,32 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# systemd-networkd
+#
+# By default networkd deletes every policy-routing rule it did not create
+# whenever it starts (ManageForeignRoutingPolicyRules=yes), and an unattended
+# upgrade of systemd restarts it. The agent puts its rules back within one
+# reconcile tick and says so, but the egress and overlay traffic of this host
+# goes the wrong way until it does.
+#
+# Warned about rather than changed, unlike on the backend and the frontend:
+# this is somebody's game server first, and a host-wide networkd setting is
+# not this installer's to make - the same reason the agent reports rp_filter
+# and never sets it.
+# ---------------------------------------------------------------------------
+
+# Every place networkd reads its configuration from, and every spelling of
+# "off" systemd accepts, so an operator who already turned it off is not told to.
+if systemctl is-active --quiet systemd-networkd 2>/dev/null &&
+	! grep -rqsiE '^[[:space:]]*ManageForeignRoutingPolicyRules[[:space:]]*=[[:space:]]*(no|false|off|0)[[:space:]]*$' \
+		/etc/systemd/networkd.conf /etc/systemd/networkd.conf.d/ \
+		/run/systemd/networkd.conf.d/ /usr/lib/systemd/networkd.conf.d/; then
+	warn "systemd-networkd is running and will delete this agent's ip rules whenever it restarts"
+	warn "  the agent restores them within 10s, but to stop it at the source:"
+	warn "    mkdir -p /etc/systemd/networkd.conf.d && printf '[Network]\\nManageForeignRoutingPolicyRules=no\\n' > /etc/systemd/networkd.conf.d/10-failover.conf"
+fi
+
+# ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
 

@@ -134,14 +134,24 @@ func EnsureProbeRoutes(ctx context.Context, r Runner, paths []model.PathConfig, 
 			problems = append(problems, p.Name+": "+err.Error())
 		}
 	}
-	// A refusal is keyed to a mark, and a mark can change: edit one in the
-	// portal, or start a backend on the shipped defaults and then receive the
-	// site's real paths. The rule for the old mark would outlive both, and
-	// unlike an orphaned lookup rule - which selects an empty table and does
-	// nothing - an orphaned refusal blackholes every packet carrying that
-	// mark, on a host that may select on it for its own policy routing.
-	// Everything in the deny band is this system's, so anything there with a
-	// mark no path carries is swept.
+	sweepOrphanedRefusals(ctx, r, all, configured)
+	if len(problems) > 0 {
+		return fmt.Errorf("some paths cannot be probed: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// sweepOrphanedRefusals removes every refusal in the deny band whose mark no
+// configured path carries.
+//
+// A refusal is keyed to a mark, and a mark can change: edit one in the portal,
+// or start a backend on the shipped defaults and then receive the site's real
+// paths. The rule for the old mark would outlive both, and unlike an orphaned
+// lookup rule - which selects an empty table and does nothing - an orphaned
+// refusal blackholes every packet carrying that mark, on a host that may select
+// on it for its own policy routing. Everything in the deny band is this
+// system's, so anything there with a mark no path carries is swept.
+func sweepOrphanedRefusals(ctx context.Context, r Runner, all string, configured map[string]bool) {
 	for _, d := range denyRulesInBand(all) {
 		if configured[d.mark] {
 			continue
@@ -149,8 +159,35 @@ func EnsureProbeRoutes(ctx context.Context, r Runner, paths []model.PathConfig, 
 		_, _ = r.Run(ctx, "ip", "rule", "del", "fwmark", d.mark, "unreachable",
 			"pref", strconv.Itoa(d.pref))
 	}
+}
+
+// EnsureProbeRules installs every path's fwmark rules and nothing else: no
+// route, and so no need for any interface to exist.
+//
+// It exists for the reconcilers' rule pass. EnsureProbeRoutes also installs
+// each path's route, and reports every tunnel that is absent as a problem,
+// which is right at apply time and wrong for a pass whose only question is
+// whether something removed the rules - a host with one tunnel down would
+// otherwise be told about it on every pass. The rules themselves are the half
+// that matters there: they select on a mark rather than a device, and the
+// refusal behind each lookup is what keeps a probe for an absent tunnel from
+// falling through to main.
+func EnsureProbeRules(ctx context.Context, r Runner, paths []model.PathConfig) error {
+	all, err := listRules(ctx, r)
+	if err != nil {
+		return err
+	}
+	configured := map[string]bool{}
+	var problems []string
+	for _, p := range paths {
+		configured[fmt.Sprintf("0x%x", p.Mark)] = true
+		if err := ensureProbeRules(ctx, r, p, all); err != nil {
+			problems = append(problems, p.Name+": "+err.Error())
+		}
+	}
+	sweepOrphanedRefusals(ctx, r, all, configured)
 	if len(problems) > 0 {
-		return fmt.Errorf("some paths cannot be probed: %s", strings.Join(problems, "; "))
+		return fmt.Errorf("probe rules incomplete: %s", strings.Join(problems, "; "))
 	}
 	return nil
 }
@@ -1160,6 +1197,32 @@ func listRulesInTable(ctx context.Context, r Runner, table int) (string, error) 
 		return "", fmt.Errorf("list ip rules for table %d: %w", table, err)
 	}
 	return out, nil
+}
+
+// RuleListing is the whole of `ip rule show`, for a reconciler that wants to
+// notice the list changing without reading back every rule it owns on every
+// tick. It is compared as text and never parsed for meaning, which is what
+// keeps the table-name aliasing described at listRulesInTable from mattering
+// here: a name prints the same way on every read.
+func RuleListing(ctx context.Context, r Runner) (string, error) { return listRules(ctx, r) }
+
+// AddedRules returns the lines of after that are not in before, trimmed. A
+// reconciler reads the listing either side of its repair pass and reports
+// these, so the journal names exactly what was missing rather than that
+// something was.
+func AddedRules(before, after string) []string {
+	had := map[string]bool{}
+	for _, l := range strings.Split(before, "\n") {
+		had[strings.TrimSpace(l)] = true
+	}
+	var out []string
+	for _, l := range strings.Split(after, "\n") {
+		l = strings.TrimSpace(l)
+		if l != "" && !had[l] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func listRules(ctx context.Context, r Runner) (string, error) {

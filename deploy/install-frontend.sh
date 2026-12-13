@@ -447,6 +447,49 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# systemd-networkd
+#
+# By default networkd deletes every policy-routing rule and route it did not
+# create whenever it starts (ManageForeignRoutingPolicyRules=yes,
+# ManageForeignRoutes=yes), and an unattended upgrade of systemd restarts it.
+# On the frontend that takes the control rule, so the backend cannot report
+# in, and the probe rules, so every prober measures whichever tunnel main
+# points at instead of its own. The agent now puts its rules back within one
+# reconcile tick, but that is ten seconds of the above on every networkd
+# restart, so it is stopped at the source here.
+#
+# Written only where networkd is enabled or running - a host on ifupdown that
+# merely has the unit installed is left alone - and never over a file that is
+# already there: the operator may have made it, and the setting is theirs.
+# Nothing is restarted - the file is read the next time networkd starts, which
+# is the moment it matters. The marker line is what lets uninstall.sh remove
+# only a copy this script wrote.
+# ---------------------------------------------------------------------------
+
+NETWORKD_DROPIN=/etc/systemd/networkd.conf.d/10-failover.conf
+if systemctl is-enabled --quiet systemd-networkd 2>/dev/null ||
+	systemctl is-active --quiet systemd-networkd 2>/dev/null; then
+	say "systemd-networkd"
+	if [ -e "$NETWORKD_DROPIN" ]; then
+		echo "  $NETWORKD_DROPIN exists, leaving it alone"
+	else
+		# Created only if missing: `install -d` resets the mode of a directory
+		# that already exists, and this one is the operator's.
+		[ -d "$(dirname "$NETWORKD_DROPIN")" ] || install -d -m 0755 "$(dirname "$NETWORKD_DROPIN")"
+		cat >"$NETWORKD_DROPIN" <<'DROPIN'
+# written by homeport's installer - removed by deploy/uninstall.sh
+# Stops systemd-networkd deleting the failover agent's ip rules and routes
+# whenever it restarts. See deploy/SETUP.md.
+[Network]
+ManageForeignRoutingPolicyRules=no
+ManageForeignRoutes=no
+DROPIN
+		chmod 0644 "$NETWORKD_DROPIN"
+		echo "  wrote $NETWORKD_DROPIN"
+	fi
+fi
+
+# ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
 

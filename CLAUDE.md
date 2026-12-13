@@ -2941,6 +2941,11 @@ Breaking any of these is a correctness bug even if the tests pass.
     callers hold it across several groups of shell-outs precisely so a decision
     cannot land between them.
 
+    **So are the `ip rule`s, though no interface takes them.** Another
+    program managing the same rule list does - see the systemd-networkd trap
+    in §8. `reconcileRules` on both agents costs one `ip rule show` per tick
+    while the list is unchanged.
+
     **The queue discipline is on that list too.** A shaper belongs to the
     interface exactly as `rp_filter` does, so `wg-quick down` takes it with the
     device and the replacement comes back with the kernel default. Nothing
@@ -3059,6 +3064,71 @@ perfect afterwards (a handshake seconds ago) while the path probes as 100%
 loss, because the packets have nowhere to go. The reconcilers exist for this;
 see invariant 18. To confirm it by hand: `ip route show table 101` should name
 the tunnel, and an empty result is the bug.
+
+**systemd-networkd deletes every `ip rule` it did not create, and the
+reconcilers used to have no answer to it.** Its default is
+`ManageForeignRoutingPolicyRules=yes` (and `ManageForeignRoutes=yes`), applied
+whenever it starts, and an unattended upgrade of systemd restarts it. On a live
+backend that took every rule this agent installs at 06:12 one morning and
+nothing said so for four days. The nftables tables survived, which is what made
+it expensive: containers on an egress network went on being marked `0x300` with
+no rule sending the mark anywhere, so they left by the house's own address;
+replies to containerised services were marked `0x200` with the same result; the
+probe refusals went too, so the one warning that had been logging every thirty
+seconds simply stopped. The routes networkd also removed were back within a
+tick, because the reconcilers repair routes. Rules were installed on apply and
+never read again, on the reasoning that rules select on marks and addresses and
+so are not lost with an interface. That reasoning is right about interfaces and
+was the whole of the gap.
+
+`Agent.reconcileRules` and `Engine.reconcileRules` close it. Each tick reads
+`ip rule show` once and compares it as text against the listing the last
+confirmed pass left; only a difference runs the full set of Ensure calls, so a
+healthy host pays one command. The pass never removes a rule the
+configuration wants: taking one away is a decision `applyPlumbing` and
+`applySystemConfig` make, and the only deletions here are the strays inside
+this system's own priority bands that the Ensure helpers sweep on apply too.
+It names what it restored at `Warn` whether or not the rest of the pass
+succeeded, logs a failed repair once per streak, and records the listing only
+when every Ensure succeeded, so a refused repair is retried rather than written
+down as the intended state. `applyPlumbing` and `applySystemConfig` clear the
+recorded listing rather than set it, which makes the tick after every apply one
+full check. Until some pass has confirmed the full set, a rule the pass adds is
+reported at `Info` as the install being finished rather than at `Warn` as a
+removal - a frontend booting ahead of `wg-quick` installs its control rule
+exactly that way - and once one has, the confirmation stays across later
+applies, because a flush landing in the ten seconds after a save is still a
+flush. The linker runs the same pass, and it now puts back its egress lookup
+and refusal too, which `retryEgress` never covered because that install had
+succeeded. Its pass runs in full every tick rather than on a changed listing,
+because `ensurePinnedRule` keeps a stray rule as the retry marker for an
+abandoned table's cleanup and reports success: recorded as the confirmed
+listing, that marker would stop the cleanup ever being retried.
+
+Whether an egress rule is still wanted is asked of the kernel
+(`sysx.TableLoaded`), never of the mode or the last push, and that is the half
+most likely to be "simplified" back. The egress table outlives both: a disarm
+leaves it loaded and marking (invariant 13), and so does a push the agent
+refused. Decided from the mode, a flush on a disarmed backend left containers
+marked `0x300` with nothing routing or refusing the mark, which is the original
+leak again. So the backend restores that rule with the real runner even in
+observe mode: it puts the host back as the disarm left it and moves nothing the
+table was not already moving. With no table loaded the rule is never added. `Agent.ensureRules` repeats
+`applyPlumbing`'s rule calls instead of being factored out of it, so the apply
+path's command order (invariant 19) is not rearranged to suit the reconciler:
+a rule added to one belongs in the other, and `agent/rules_reconcile_test.go`
+measures the repair against what `applyPlumbing` actually wrote so that
+forgetting fails a test. The backend and frontend installers also write
+`/etc/systemd/networkd.conf.d/10-failover.conf` where networkd is enabled or
+running, because
+ten seconds of misrouted replies on every networkd restart is still a fault.
+They never overwrite an existing file there, and `uninstall.sh` removes only a
+copy carrying the installer's marker line, and keeps even that with
+`--keep-config`. The linker's installer only warns,
+for the reason the linker reports `rp_filter` rather than setting it.
+
+The fingerprint: `ip rule show` listing only `local`, `main` and `default`
+while `nft list tables` still shows the `failover` tables.
 
 **A tunnel that was absent at startup is a different case, and it was not
 repaired.** A table that has never held a route does not exist to the kernel,
@@ -3977,6 +4047,17 @@ where a subtle regression would be invisible in production until an outage:
   an empty table) is repaired too, an intact system is left completely alone, a
   tunnel that has not come back is skipped, and observe mode repairs
   measurement without installing anything that moves traffic.
+- `agent/rules_reconcile_test.go`, `engine/rules_reconcile_test.go` - every
+  rule the apply path installed comes back after the list is flushed the way
+  systemd-networkd flushes it, measured against what `applyPlumbing` and
+  `applySystemConfig` actually wrote rather than a list typed out here, and the
+  journal names what was restored. An unchanged list costs one `ip rule show`
+  and nothing else; a repair the kernel refused is retried on the next tick
+  rather than recorded as done; observe mode is not given an egress rule by the
+  repair while its probe rules still come back; and an agent that has applied
+  nothing, or a frontend that has been reverted, issues no rule commands at
+  all. The fake rule list is copied between the two packages because test
+  files cannot be shared; keep them in step.
 - `engine/detection_test.go`: a new prober generation sends at once and a
   decision change sends again at once rather than on the standby ticker, both
   proved from outside by watching a loopback socket; a nudge with no loop to

@@ -20,6 +20,7 @@ package linker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -70,6 +71,13 @@ type Linker struct {
 	// and the reconcile loop can reach applyEgress, and two runs interleaving
 	// would race `nft -f` against `ip rule add` for the same table.
 	applyMu sync.Mutex
+
+	// The rule pass, guarded by applyMu. rulesConfirmed says a pass has found
+	// the full set at least once, which separates a rule something removed
+	// from one that had not gone in yet, and rulesFailing marks a streak of
+	// failed repairs. See reconcileRules.
+	rulesConfirmed bool
+	rulesFailing   bool
 }
 
 // table is the routing table this host uses for overlay traffic.
@@ -276,6 +284,109 @@ func (l *Linker) retryEgress(ctx context.Context) {
 	l.applyEgress(ctx, want)
 }
 
+// reconcileRules puts back any policy-routing rule this agent installed that
+// is no longer in the kernel, and says so.
+//
+// The same pass the backend and the frontend run, for the same cause:
+// systemd-networkd by default deletes every rule it did not create whenever it
+// starts, and an unattended upgrade restarts it. The overlay rule and the
+// return mark rule were already put back every tick, in silence; the egress
+// lookup and its refusal were not put back at all, because retryEgress covers
+// an install that failed and this one had succeeded. The egress table is not
+// lost that way, so it went on marking container traffic 0x301 with neither
+// the lookup nor the refusal behind it, and a marked packet fell through to
+// main and left by this host's own internet - the leak the rules-before-ruleset
+// ordering in installEgress exists to prevent, reached from the other side.
+//
+// The full pass runs every tick, unlike the backend's and the frontend's, and
+// that is not an oversight: this agent always re-ensured its rules every tick,
+// and the Ensure helpers carry a retry the rule listing cannot see. A change of
+// linker.table leaves a stray rule into the old table as the marker that the
+// old table still holds this system's default route; ensurePinnedRule keeps
+// that marker whenever the cleanup fails and returns success. Gated on the
+// listing changing, the marker would be recorded as the confirmed state and
+// the cleanup never tried again - the host's own second-ISP table left
+// pointing at the backend for good. Under applyMu, so a push cannot add or
+// remove rules between the two listings and have its own work reported as a
+// restoration, or remove egress between the table being read and the rule
+// going back.
+func (l *Linker) reconcileRules(ctx context.Context) {
+	l.applyMu.Lock()
+	defer l.applyMu.Unlock()
+	li := l.boot.Linker
+
+	before, err := sysx.RuleListing(ctx, l.runner)
+	if err != nil {
+		l.rulesFailed(err)
+		return
+	}
+
+	var errs []error
+	if err := sysx.EnsureLinkerRule(ctx, l.runner, li.OverlayIP, li.BackendLAN, l.table()); err != nil {
+		errs = append(errs, fmt.Errorf("overlay rule: %w", err))
+	}
+	// Only where the table it selects is loaded: the rule on its own is
+	// plumbing that reads as correct in `ip rule` for a table never built.
+	if l.returnPathOK() {
+		if err := sysx.EnsureLinkerMarkRule(ctx, l.runner, li.BackendLAN, l.table()); err != nil {
+			errs = append(errs, fmt.Errorf("return mark rule: %w", err))
+		}
+	}
+	// Wherever the egress table is loaded, asked of the kernel rather than of
+	// the last push: a push whose networks all failed to parse leaves the
+	// previous table in place and marking, and so does a later install that
+	// failed. With no table there is nothing to protect, and this must not be
+	// what gives a host the rule.
+	if loaded, err := sysx.TableLoaded(ctx, l.runner, sysx.NFTLinkerEgressTable); err != nil {
+		errs = append(errs, fmt.Errorf("read the egress table: %w", err))
+	} else if loaded {
+		if err := sysx.EnsureLinkerEgressRule(ctx, l.runner, li.BackendLAN, l.table()); err != nil {
+			errs = append(errs, fmt.Errorf("egress rule: %w", err))
+		}
+	}
+
+	after, readErr := sysx.RuleListing(ctx, l.runner)
+	if readErr == nil {
+		if added := sysx.AddedRules(before, after); len(added) > 0 {
+			if l.rulesConfirmed {
+				l.log.Warn("restored policy-routing rules that were missing from the kernel; "+
+					"unless a failed rule install was logged just before this, something on this host removed them",
+					"rules", added,
+					"hint", "systemd-networkd deletes rules it did not create unless "+
+						"ManageForeignRoutingPolicyRules=no is set - see deploy/SETUP.md")
+			} else {
+				l.log.Info("installed policy-routing rules that were missing from the kernel; "+
+					"no pass had confirmed them yet, so this is most likely the install being finished",
+					"rules", added,
+					"hint", "if it follows a systemd-networkd restart, see deploy/SETUP.md")
+			}
+		}
+	}
+
+	if err := errors.Join(append(errs, readErr)...); err != nil {
+		l.rulesFailed(err)
+		return
+	}
+	if l.rulesFailing {
+		l.rulesFailing = false
+		l.log.Info("policy-routing rules are complete again")
+	}
+	l.rulesConfirmed = true
+}
+
+// rulesFailed reports a rule pass that could not finish, once per streak: it
+// is retried every ten seconds, and a line per attempt would push everything
+// else out of the journal for as long as the fault lasted.
+func (l *Linker) rulesFailed(err error) {
+	if l.rulesFailing {
+		return
+	}
+	l.rulesFailing = true
+	l.log.Error("cannot restore the policy-routing rules; this host's overlay traffic "+
+		"or container egress may be leaving by the wrong route. Retrying every tick",
+		"err", err)
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -396,18 +507,12 @@ func (l *Linker) reconcile(ctx context.Context) {
 		l.log.Error("overlay address missing and could not be restored",
 			"address", li.OverlayIP, "err", err)
 	}
-	if err := sysx.EnsureLinkerRule(ctx, l.runner, li.OverlayIP, li.BackendLAN, l.table()); err != nil {
-		l.log.Error("overlay policy rule missing and could not be restored", "err", err)
-	}
-	// The rule goes back only where the table it selects is actually loaded,
-	// and an attempt that failed is retried whole. An nftables table is not
-	// lost with an interface the way a rule or a route is, so there is nothing
-	// to repair in the ordinary case and no reason to reload it every tick.
-	if l.returnPathOK() {
-		if err := sysx.EnsureLinkerMarkRule(ctx, l.runner, li.BackendLAN, l.table()); err != nil {
-			l.log.Error("return mark rule missing and could not be restored", "err", err)
-		}
-	} else {
+	// The marking table and its rule, retried whole while the table has never
+	// loaded. An nftables table is not lost with an interface the way a rule
+	// or a route is, so there is nothing to repair in the ordinary case and no
+	// reason to reload it every tick; once it is in, reconcileRules keeps its
+	// rule.
+	if !l.returnPathOK() {
 		l.ensureReturnPath(ctx)
 	}
 
@@ -417,6 +522,10 @@ func (l *Linker) reconcile(ctx context.Context) {
 	// there is no route to the backend to scope the source NAT to - would
 	// otherwise last until somebody saved settings again.
 	l.retryEgress(ctx)
+
+	// After the two installs above, so that finishing one of them is not then
+	// reported as a rule something removed.
+	l.reconcileRules(ctx)
 
 	via, err := sysx.LinkerRouteVia(ctx, l.runner, l.table())
 	if err != nil {

@@ -157,6 +157,9 @@ func TestDryRunnerSuppressesMutationsButRunsQueries(t *testing.T) {
 		{"ip", "rule", "show", "table", "101"},
 		{"ip", "-o", "addr", "show"},
 		{"nft", "list", "ruleset"},
+		// TableLoaded: the rule reconcilers ask it whether an egress table is
+		// still loaded, and in observe mode an answer of "" would read as no.
+		{"nft", "list", "tables"},
 		{"wg", "show", "all", "latest-handshakes"},
 
 		// EnsureQdisc runs through the mode-gated runner, so this one was live:

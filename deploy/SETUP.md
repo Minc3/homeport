@@ -363,6 +363,25 @@ probed within a few seconds.
 If it does not, the secret is the first thing to check: it must be
 byte identical on both hosts.
 
+If systemd-networkd is enabled or running, the backend and frontend
+installers also write
+`/etc/systemd/networkd.conf.d/10-failover.conf`, setting
+`ManageForeignRoutingPolicyRules=no` and `ManageForeignRoutes=no`. By default
+networkd deletes every `ip rule` and route it did not create each time it
+starts, and an unattended upgrade of systemd restarts it without asking. On
+the backend that sends container egress out the house's own address and every
+reply to a published service out the LAN instead of down the tunnel. The agent
+puts its rules back within ten seconds and logs `restored policy-routing
+rules` when it does, but the drop-in is what stops it happening at all. An
+existing file at that path is left alone, and nothing is restarted: networkd
+reads it the next time it starts. To check by hand:
+
+```sh
+ip rule show | grep -c lookup                 # note the count
+sudo systemctl restart systemd-networkd; sleep 3
+ip rule show | grep -c lookup                 # must not have dropped
+```
+
 ---
 
 ## 6. First login
@@ -1010,6 +1029,7 @@ keep working off the old agent's rules while the portal says nothing is armed.
 | All three paths healthy but nothing published works | `AllowedIPs` on the backend's peers | not `0.0.0.0/0` (step 2.2) |
 | Two paths read 100% loss | `sysctl net.ipv4.conf.all.rp_filter` | a sysctl drop-in resetting it (step 8) |
 | A path stays down after a tunnel restart | `ip route show table 101` empty | wait 10s for the reconciler; if it persists, check the agent is running |
+| Containers leave by the house's address, or published services hang, and `ip rule show` lists only `local`, `main` and `default` | `systemctl is-active systemd-networkd`; `journalctl -u failover-backend \| grep 'restored policy-routing'` | networkd deleted the agent's rules when it restarted. The agent restores them within 10s; the drop-in from step 5 stops it at the source |
 | Probes measure the wrong tunnel | `ip route get 10.99.0.2 mark 0x102` | a duplicate fwmark or table between paths |
 | All three tunnels probe healthy but never fail over | pfSense gateway monitoring | monitoring action not disabled (step 3.2) |
 | Agent restart loops on permission denied | `ls -l /etc/failover/*.json` | not owned by root; `chown root:root`, `chmod 0600` |

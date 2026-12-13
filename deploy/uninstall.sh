@@ -394,6 +394,24 @@ systemctl daemon-reload
 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
+# systemd-networkd drop-in
+#
+# Only the copy the installer wrote, recognised by its marker line. A file the
+# operator made by hand is theirs and is left alone, and so is the directory,
+# which may have been there first. Kept with --keep-config, since that is a
+# reinstall in progress and the agent coming back needs it as much as the one
+# leaving. Nothing is restarted: networkd reads the change the next time it
+# starts.
+# ---------------------------------------------------------------------------
+
+NETWORKD_DROPIN=/etc/systemd/networkd.conf.d/10-failover.conf
+if [ "$KEEP_CONFIG" -eq 0 ] && [ -f "$NETWORKD_DROPIN" ] &&
+	grep -q "written by homeport's installer" "$NETWORKD_DROPIN"; then
+	rm -f "$NETWORKD_DROPIN"
+	echo "  removed $NETWORKD_DROPIN"
+fi
+
+# ---------------------------------------------------------------------------
 # Overlay address
 #
 # After the unit is stopped, never before: the reconcilers re-read the kernel

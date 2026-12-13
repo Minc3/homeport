@@ -10,6 +10,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -85,6 +87,24 @@ type Agent struct {
 	// further groups of shell-outs, so that a decision cannot slip between
 	// them, and Run calls it before any of these goroutines exist.
 	applyMu sync.Mutex
+
+	// The reconciler's rule pass, all guarded by applyMu. See reconcileRules.
+	//
+	// rulesOwned is set once applyPlumbing has installed the rules, so an agent
+	// that has installed nothing repairs nothing. rulesSeen is the `ip rule
+	// show` listing as it stood after the last pass that confirmed every rule
+	// this agent owns was present; while the kernel still prints exactly that
+	// there is nothing to check. rulesConfirmed says such a pass has happened
+	// at least once, which is what separates a rule something removed from one
+	// that was never in: until then an addition is the install being finished.
+	// It stays set across later applies, because a flush landing in the ten
+	// seconds after a push is still a flush. rulesFailing marks a streak of
+	// failed repairs, so the error is logged once per streak rather than every
+	// ten seconds.
+	rulesOwned     bool
+	rulesSeen      string
+	rulesConfirmed bool
+	rulesFailing   bool
 }
 
 // New builds a backend agent.
@@ -372,6 +392,13 @@ func (a *Agent) applyPlumbing(ctx context.Context, cfg proto.BackendConfig) {
 			}
 		}
 	}
+
+	// Hand the rules to the reconciler. The listing is cleared rather than
+	// recorded, so the next tick runs one full check: anything above that
+	// failed to go in is then retried, rather than being written down as the
+	// state the kernel is meant to be in.
+	a.rulesOwned = true
+	a.rulesSeen = ""
 }
 
 // applyShaping puts a queue discipline on each tunnel this host sends into.
@@ -828,6 +855,8 @@ func (a *Agent) reconcileRouting(ctx context.Context) {
 
 	real := a.realRunner()
 
+	a.reconcileRules(ctx, cfg, real)
+
 	for _, p := range cfg.Paths {
 		// A tunnel that is still down is a path that is down, not a repair.
 		if !a.ifaceExists(p.Iface) {
@@ -924,6 +953,141 @@ func (a *Agent) reconcileRouting(ctx context.Context) {
 			a.log.Warn("restored the return path", "iface", iface, "was", via)
 		}
 	}
+}
+
+// reconcileRules puts back any policy-routing rule this agent installed that
+// is no longer in the kernel.
+//
+// The rest of reconcileRouting repairs what an interface takes with it when it
+// is deleted. Rules are not lost that way - they select on marks and
+// addresses, not devices - so they were installed at startup and on a push and
+// never read again. What does remove them is another program managing the same
+// rule list, and the one that found this is systemd-networkd, which by default
+// (ManageForeignRoutingPolicyRules=yes) deletes every rule it did not create
+// whenever it starts. An unattended upgrade restarting it took every rule on a
+// live backend at once, and nothing said so for four days: the nftables tables
+// survived, so container traffic went on being marked for the tunnel while no
+// rule sent the mark anywhere, and it left by the house's own address; every
+// reply to a published service lost its route back down the tunnel; and the
+// probe refusals went with them, so the one warning that had been logging
+// every thirty seconds stopped.
+//
+// A healthy host costs one `ip rule show` per tick. The full check - the same
+// Ensure calls applyPlumbing makes, each of which reads before it writes - runs
+// only when that listing differs from the last one confirmed, which is after a
+// push, after something else on the host edited the list, and on every tick
+// until a failed repair succeeds. It never removes a rule the configuration
+// wants; the only deletions are the ones the Ensure helpers make on apply too,
+// strays inside this system's own priority bands. Taking a rule away because
+// the configuration no longer wants it is applyPlumbing's decision, not this.
+func (a *Agent) reconcileRules(ctx context.Context, cfg proto.BackendConfig, real sysx.Runner) {
+	if !a.rulesOwned {
+		return
+	}
+	before, err := sysx.RuleListing(ctx, real)
+	if err != nil {
+		a.rulesFailed(err)
+		return
+	}
+	if before == a.rulesSeen {
+		return
+	}
+	ensureErr := a.ensureRules(ctx, cfg, real)
+
+	// Reported whether or not every call succeeded: a rule put back by one
+	// Ensure is a fact about the host even when another failed, and the next
+	// tick's listing already contains it, so this is the only chance to say so.
+	after, readErr := sysx.RuleListing(ctx, real)
+	if readErr == nil {
+		if added := sysx.AddedRules(before, after); len(added) > 0 {
+			if a.rulesConfirmed {
+				a.log.Warn("restored policy-routing rules that were missing from the kernel; "+
+					"unless a failed rule install was logged just before this, something on this host removed them",
+					"rules", added,
+					"hint", "systemd-networkd deletes rules it did not create unless "+
+						"ManageForeignRoutingPolicyRules=no is set - see deploy/SETUP.md")
+			} else {
+				// No pass has yet confirmed the full set was ever in: this is
+				// the agent's own install being finished, not a removal.
+				a.log.Info("installed policy-routing rules that were missing from the kernel; "+
+					"no pass had confirmed them yet, so this is most likely the install being finished",
+					"rules", added,
+					"hint", "if it follows a systemd-networkd restart, see deploy/SETUP.md")
+			}
+		}
+	}
+
+	if err := errors.Join(ensureErr, readErr); err != nil {
+		// rulesSeen is left alone, so the next tick tries again.
+		a.rulesFailed(err)
+		return
+	}
+	if a.rulesFailing {
+		a.rulesFailing = false
+		a.log.Info("policy-routing rules are complete again")
+	}
+	a.rulesSeen = after
+	a.rulesConfirmed = true
+}
+
+// rulesFailed reports a rule pass that could not finish, once per streak: it
+// is retried every ten seconds, and a line per attempt would push everything
+// else out of the journal for as long as the fault lasted.
+func (a *Agent) rulesFailed(err error) {
+	if a.rulesFailing {
+		return
+	}
+	a.rulesFailing = true
+	a.log.Error("cannot restore the policy-routing rules; published replies, probes "+
+		"or container egress may be leaving by the wrong route. Retrying every tick",
+		"err", err)
+}
+
+// ensureRules makes the same rule calls applyPlumbing does, in the same order,
+// and nothing else. Kept beside reconcileRules rather than factored out of
+// applyPlumbing so that the apply path - whose commands invariant 19 pins
+// byte-for-byte on a site with no subnet - is not reordered to suit it. A rule
+// added to applyPlumbing belongs here too, or a flush takes it for good.
+func (a *Agent) ensureRules(ctx context.Context, cfg proto.BackendConfig, real sysx.Runner) error {
+	paths := make([]model.PathConfig, 0, len(cfg.Paths))
+	for _, p := range cfg.Paths {
+		paths = append(paths, model.PathConfig{
+			ID: p.ID, Name: p.Name, Iface: p.Iface, Table: p.Table, Mark: p.Mark,
+		})
+	}
+	var errs []error
+	if err := sysx.EnsureProbeRules(ctx, real, paths); err != nil {
+		errs = append(errs, err)
+	}
+	if err := sysx.EnsureReturnRule(ctx, real, cfg.Overlay.BackendIP, cfg.Overlay.Subnet); err != nil {
+		errs = append(errs, fmt.Errorf("return rule: %w", err))
+	}
+	if err := sysx.EnsureOverlayLocalRule(ctx, real, cfg.Overlay.Subnet); err != nil {
+		errs = append(errs, fmt.Errorf("overlay-local rule: %w", err))
+	}
+	if err := sysx.EnsureFrontendLocalRule(ctx, real, cfg.Overlay.FrontendIP, cfg.Overlay.Subnet); err != nil {
+		errs = append(errs, fmt.Errorf("frontend-local rule: %w", err))
+	}
+	if err := sysx.EnsureReturnMarkRule(ctx, real); err != nil {
+		errs = append(errs, fmt.Errorf("return-mark rule: %w", err))
+	}
+	// The egress lookup and its refusal wherever the egress table is loaded,
+	// and nowhere else. Asked of the kernel, not of the mode or the pushed
+	// networks, because the table outlives both: a disarm leaves it loaded and
+	// marking (invariant 13), and so does a push applyEgress refused. A table
+	// still marking 0x300 with no rule behind it sends containers out by the
+	// house's own address, so the rule goes back with the real runner even in
+	// observe mode - that puts the host back as the disarm left it, and moves
+	// nothing the table was not already moving. With no table there is
+	// nothing to protect, and this must not be what gives a host the rule.
+	if loaded, err := sysx.TableLoaded(ctx, real, sysx.NFTEgressTable); err != nil {
+		errs = append(errs, fmt.Errorf("read the egress table: %w", err))
+	} else if loaded {
+		if err := sysx.EnsureEgressRule(ctx, real); err != nil {
+			errs = append(errs, fmt.Errorf("egress rule: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // applyDecision installs the routing for one decision. It is the synchronous
